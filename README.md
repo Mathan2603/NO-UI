@@ -1,49 +1,45 @@
-# Groww NSE F&O Paper Trading Bot (Console Only)
+# Groww NSE F&O Multi-Index Auto-Trader (Console First)
 
-A deterministic, console-only paper trading bot for NSE index options using the Groww Python SDK. It is explicitly designed to comply with Groww API constraints (no websockets, no UI frameworks, and strict separation of monthly vs. weekly option LTP calls).
+Upgraded console-first trading engine for NSE index options on the Groww Python SDK.
 
-## Key Compliance Points
-- **Index LTPs** use `get_ltp()` with `exchange=NSE` and `segment=CASH`.
-- **Monthly options** use `get_ltp()` in batches of 50 symbols max.
-- **Weekly options** use `get_quote()` one symbol at a time.
-- **Expiries** always come from `get_expiries()` (no hardcoded dates).
-- **Contracts** are validated via `get_contracts()` to avoid guessing symbols.
-- **Symbol formats** follow Groww's strict index and option naming conventions.
-- **Console-only output** (no UI frameworks, no web servers).
+## What this version adds
+- 5-second cycle manager: `NIFTY -> BANKNIFTY -> FINNIFTY`
+- 15-minute candle fetch + candle cache (`get_historical_candles`)
+- Candle fetch logs with latest timestamp + latest candle OHLC
+- Dynamic ATM option universe selection with expiry/contracts validation (`get_expiries`, `get_contracts`)
+- Market state engine: `TREND_UP`, `TREND_DOWN`, `RANGE`, `VOLATILE`, `NEWS_RISK`
+- Strategy signal hooks using EMA(9), EMA(21), VWAP, volume spike, and break-of-structure checks
+- Capital refresh for live mode (`get_available_margin_details`)
+- Dynamic position sizing (`1% risk / SL distance`) and volatility scaling
+- Risk controls: max open trades, trades/day, trades/index, daily loss limit, per-index cooldown
+- Position recovery from database on restart
+- API health/guard checks with auto-pause conditions
+- Persistent SQLite logging for trades, positions, equity, logs, errors, news, token status, performance
+- Daily SQLite backup
 
-## Quick Start
-1. Install the Groww Python SDK (per Groww docs).  
-2. Export your token:
-   ```bash
-   export GROWW_API_TOKEN="your_token_here"
-   ```
-3. Run the bot:
-   ```bash
-   python paper_trading_bot.py
-   ```
+## Groww compliance model
+- No websocket use (polling only).
+- Poll interval default = 5s.
+- Index LTP uses `get_ltp()`.
+- Option quotes follow SDK wrappers (`get_ltp` batch path and `get_quote` single-symbol path).
+- Symbols are never hardcoded blindly; expiry/contracts are fetched and validated.
 
-## Environment Variables
-| Variable | Default | Description |
-| --- | --- | --- |
-| `GROWW_API_TOKEN` | (required) | Groww API token |
-| `POLL_INTERVAL_S` | `5` | Polling interval in seconds |
-| `CASH_START` | `1000000` | Starting virtual cash |
-| `STOP_LOSS_PCT` | `0.25` | Stop-loss percent from entry |
-| `TARGET_PCT` | `0.5` | Target percent from entry |
-| `TRAILING_SL_PCT` | `0.2` | Trailing SL percent when in profit |
-| `INCLUDE_FINNIFTY` | `false` | Include FINNIFTY index |
-| `ENABLE_WEEKLY` | `true` | Enable weekly option quotes |
-| `ENABLE_MONTHLY` | `true` | Enable monthly option LTPs |
+## Run
+```bash
+export GROWW_API_TOKEN="your_token"
+python paper_trading_bot.py
+```
 
-## What It Prints
-- Index LTPs
-- Option LTP request counts (requested/fetched)
-- Sample option LTPs
-- Open positions (ASCII table)
-- Cash, realized, unrealized, total P&L
+## Environment variables
+- `GROWW_API_TOKEN` (required)
+- `POLL_INTERVAL_S` (default `5`)
+- `CASH_START` (default `1000000`)
+- `TRAILING_SL_PCT` (default `0.2`)
+- `ENGINE_MODE` (`PAPER` or `LIVE`, default `PAPER`)
+- `DB_PATH` (default `autotrader.db`)
+- `DB_BACKUP_PATH` (default `/backup/trades_backup.db`)
 
-## Strategy Hooks
-The bot runs in **dry-run mode** and does not open trades automatically. Use the provided `Portfolio` and `Position` primitives to add your deterministic strategy logic while preserving the risk management safeguards.
-
-## Important Note on Documentation Access
-The Groww documentation URLs provided in the prompt are protected by a 403 response from the environment. A reference summary can be maintained locally once the docs are accessible.
+## Notes
+- In `LIVE` mode, capital is refreshed through Groww margin APIs.
+- In `PAPER` mode, capital is debited/credited by simulated trade fills.
+- The engine is intentionally modular so existing modules can attach to database-backed state.
