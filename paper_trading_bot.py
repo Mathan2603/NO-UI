@@ -1,26 +1,35 @@
-"""Console-only paper trading bot for NSE F&O using the Groww Python SDK.
+"""Console-first multi-index auto-trader scaffold for Groww NSE F&O.
 
-Key constraints enforced:
-- CASH segment for index LTPs via get_ltp
-- Monthly options via get_ltp (<= 50 symbols per request)
-- Weekly options via get_quote (one symbol per request)
-- Expiries sourced from get_expiries (never hardcoded)
-- Deterministic behavior with explicit logging and no silent exception handling
+This version extends the existing architecture with:
+- 5-second cycle manager (NIFTY -> BANKNIFTY -> FINNIFTY)
+- 15m candle cache via get_historical_candles
+- Option strike selection around ATM with contract validation
+- Market state classification + signal engine hooks
+- Risk controls, cooldowns, and engine guard logic
+- SQLite persistence for trades/logs/errors/news/performance/token status
+- Live capital refresh support (get_available_margin_details)
+
+The bot is resilient and modular, while keeping Groww polling constraints.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import os
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from growwapi import GrowwClient
 
+# ---- Core constants ----
 CASH_SEGMENT = "CASH"
+FNO_SEGMENT = "FNO"
 NSE_EXCHANGE = "NSE"
 
 INDEX_SYMBOLS = {
@@ -28,108 +37,174 @@ INDEX_SYMBOLS = {
     "BANKNIFTY": "NSE_BANKNIFTY",
     "FINNIFTY": "NSE_FINNIFTY",
 }
+CYCLE_ORDER = ["NIFTY", "BANKNIFTY", "FINNIFTY"]
 
-STRIKE_STEPS = {
-    "NIFTY": 50,
-    "BANKNIFTY": 100,
-    "FINNIFTY": 50,
-}
-
-DEFAULT_LOT_SIZES = {
-    "NIFTY": 50,
-    "BANKNIFTY": 15,
-    "FINNIFTY": 40,
-}
+STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100, "FINNIFTY": 50}
+DEFAULT_LOT_SIZES = {"NIFTY": 50, "BANKNIFTY": 15, "FINNIFTY": 40}
 
 
 @dataclass
 class Config:
     api_token: str
     poll_interval_s: int = 5
-    strikes_each_side: int = 10
     cash_start: float = 1_000_000.0
-    sl_pct: float = 0.25
-    target_pct: float = 0.5
     trailing_sl_pct: float = 0.2
-    include_finnifty: bool = False
-    enable_weekly: bool = True
-    enable_monthly: bool = True
-    dry_run_only: bool = True
+    mode: str = "PAPER"  # PAPER or LIVE
+    max_open_trades: int = 5
+    max_trades_per_day: int = 10
+    max_daily_loss_pct: float = 0.03
+    max_trades_per_index: int = 2
+    cooldown_minutes: int = 10
+    db_path: str = "autotrader.db"
+    backup_path: str = "/backup/trades_backup.db"
+    news_poll_s: int = 60
+    include_atm_in_chain: bool = True
 
 
 @dataclass
 class Position:
     symbol: str
+    index_name: str
+    trade_type: str
     quantity: int
     entry_price: float
     stop_loss: float
     target: float
+    engine_mode: str
+    entry_time: dt.datetime = field(default_factory=dt.datetime.utcnow)
     ltp: float = 0.0
-    unrealized_pnl: float = 0.0
-    opened_at: dt.datetime = field(default_factory=dt.datetime.utcnow)
 
 
 @dataclass
-class Portfolio:
-    cash_available: float
-    open_positions: Dict[str, Position] = field(default_factory=dict)
-    closed_positions: List[Position] = field(default_factory=list)
-    realized_pnl: float = 0.0
-    unrealized_pnl: float = 0.0
-
-    def can_open(self, symbol: str, cost: float) -> bool:
-        if symbol in self.open_positions:
-            return False
-        return self.cash_available >= cost
-
-    def open_position(self, position: Position) -> None:
-        cost = position.entry_price * position.quantity
-        if not self.can_open(position.symbol, cost):
-            raise ValueError(
-                f"Cannot open position {position.symbol}. "
-                f"Open already: {position.symbol in self.open_positions}, "
-                f"cash needed: {cost:.2f}, cash available: {self.cash_available:.2f}."
-            )
-        self.cash_available -= cost
-        self.open_positions[position.symbol] = position
-
-    def update_market(self, symbol: str, ltp: float, trailing_sl_pct: float) -> None:
-        if symbol not in self.open_positions:
-            return
-        position = self.open_positions[symbol]
-        position.ltp = ltp
-        position.unrealized_pnl = (ltp - position.entry_price) * position.quantity
-        if ltp > position.entry_price:
-            new_sl = ltp * (1 - trailing_sl_pct)
-            if new_sl > position.stop_loss:
-                position.stop_loss = new_sl
-
-    def close_if_needed(self, symbol: str) -> Optional[Position]:
-        if symbol not in self.open_positions:
-            return None
-        position = self.open_positions[symbol]
-        if position.ltp <= position.stop_loss or position.ltp >= position.target:
-            pnl = (position.ltp - position.entry_price) * position.quantity
-            self.realized_pnl += pnl
-            self.cash_available += position.ltp * position.quantity
-            self.closed_positions.append(position)
-            del self.open_positions[symbol]
-            return position
-        return None
-
-    def recompute_totals(self) -> None:
-        self.unrealized_pnl = sum(pos.unrealized_pnl for pos in self.open_positions.values())
+class CandleCacheEntry:
+    candles: List[dict]
+    latest_bucket_end: dt.datetime
 
 
-@dataclass(frozen=True)
-class ExpiryInfo:
-    date: dt.date
-    raw: str
+class Database:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        cursor = self.conn.cursor()
+        cursor.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT,
+                index_name TEXT,
+                symbol TEXT,
+                trade_type TEXT,
+                entry_price REAL,
+                quantity INTEGER,
+                stop_loss REAL,
+                target REAL,
+                exit_price REAL,
+                pnl REAL,
+                status TEXT,
+                engine_mode TEXT
+            );
+            CREATE TABLE IF NOT EXISTS open_positions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT UNIQUE,
+                index_name TEXT,
+                entry_price REAL,
+                quantity INTEGER,
+                stop_loss REAL,
+                target REAL,
+                entry_time TEXT,
+                trade_type TEXT,
+                engine_mode TEXT
+            );
+            CREATE TABLE IF NOT EXISTS equity_curve (
+                timestamp TEXT,
+                capital REAL,
+                daily_pnl REAL,
+                total_pnl REAL,
+                drawdown REAL
+            );
+            CREATE TABLE IF NOT EXISTS system_logs (
+                timestamp TEXT,
+                module TEXT,
+                log_level TEXT,
+                message TEXT
+            );
+            CREATE TABLE IF NOT EXISTS error_logs (
+                timestamp TEXT,
+                module TEXT,
+                symbol TEXT,
+                error_type TEXT,
+                error_message TEXT,
+                api_response TEXT
+            );
+            CREATE TABLE IF NOT EXISTS news_feed (
+                timestamp TEXT,
+                headline TEXT,
+                source TEXT,
+                impact_level TEXT
+            );
+            CREATE TABLE IF NOT EXISTS token_status (
+                token_id TEXT PRIMARY KEY,
+                status TEXT,
+                last_checked TEXT,
+                failure_count INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS performance_stats (
+                timestamp TEXT,
+                win_rate REAL,
+                profit_factor REAL,
+                avg_rr REAL,
+                max_drawdown REAL,
+                trades_today INTEGER
+            );
+            """
+        )
+        self.conn.commit()
+
+    def execute(self, query: str, params: tuple = ()) -> None:
+        self.conn.execute(query, params)
+        self.conn.commit()
+
+    def fetchall(self, query: str, params: tuple = ()) -> List[sqlite3.Row]:
+        return self.conn.execute(query, params).fetchall()
+
+    def log(self, module: str, level: str, message: str) -> None:
+        self.execute(
+            "INSERT INTO system_logs(timestamp,module,log_level,message) VALUES(?,?,?,?)",
+            (dt.datetime.utcnow().isoformat(), module, level, message),
+        )
+
+    def log_error(
+        self, module: str, symbol: str, err_type: str, message: str, api_response: str = ""
+    ) -> None:
+        self.execute(
+            "INSERT INTO error_logs(timestamp,module,symbol,error_type,error_message,api_response) VALUES(?,?,?,?,?,?)",
+            (dt.datetime.utcnow().isoformat(), module, symbol, err_type, message, api_response),
+        )
 
 
 class GrowwClientWrapper:
-    def __init__(self, api_token: str) -> None:
+    def __init__(self, api_token: str, db: Database) -> None:
         self.client = GrowwClient(api_token)
+        self.db = db
+        self.api_failures = 0
+        self.api_latency_ms: List[float] = []
+
+    def _safe_call(self, label: str, func, *args):
+        started = time.time()
+        try:
+            payload = func(*args)
+            self.api_failures = 0
+            self.api_latency_ms.append((time.time() - started) * 1000)
+            self.api_latency_ms = self.api_latency_ms[-100:]
+            return payload
+        except Exception as exc:
+            self.api_failures += 1
+            self.db.log_error("API", "", "API_ERROR", f"{label}: {exc}")
+            raise
 
     def get_ltp(self, symbols: Sequence[str], exchange: str, segment: str) -> dict:
         return self._safe_call("get_ltp", self.client.get_ltp, symbols, exchange, segment)
@@ -143,18 +218,28 @@ class GrowwClientWrapper:
     def get_contracts(self, exchange: str, underlying: str, expiry: str) -> dict:
         return self._safe_call("get_contracts", self.client.get_contracts, exchange, underlying, expiry)
 
-    @staticmethod
-    def _safe_call(label: str, func, *args, **kwargs):
-        try:
-            return func(*args, **kwargs)
-        except Exception as exc:
-            print(f"[ERROR] {label} failed: {exc}", file=sys.stderr)
-            raise
+    def get_historical_candles(
+        self,
+        exchange: str,
+        segment: str,
+        groww_symbol: str,
+        start_time: dt.datetime,
+        end_time: dt.datetime,
+        candle_interval: str,
+    ) -> dict:
+        return self._safe_call(
+            "get_historical_candles",
+            self.client.get_historical_candles,
+            exchange,
+            segment,
+            groww_symbol,
+            start_time,
+            end_time,
+            candle_interval,
+        )
 
-
-def chunked(items: Sequence[str], size: int) -> Iterable[List[str]]:
-    for index in range(0, len(items), size):
-        yield list(items[index : index + size])
+    def get_available_margin_details(self) -> dict:
+        return self._safe_call("get_available_margin_details", self.client.get_available_margin_details)
 
 
 def parse_date(value) -> Optional[dt.date]:
@@ -164,97 +249,17 @@ def parse_date(value) -> Optional[dt.date]:
         return value
     if not value:
         return None
-    if isinstance(value, (int, float)):
-        return dt.date.fromtimestamp(value)
-    value_str = str(value)
+    v = str(value)
     for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d%b%Y", "%d %b %Y", "%d %B %Y"):
         try:
-            return dt.datetime.strptime(value_str, fmt).date()
+            return dt.datetime.strptime(v, fmt).date()
         except ValueError:
-            continue
+            pass
     return None
 
 
 def is_last_thursday(expiry: dt.date) -> bool:
-    if expiry.weekday() != 3:
-        return False
-    next_week = expiry + dt.timedelta(days=7)
-    return next_week.month != expiry.month
-
-
-def select_expiries(expiry_payload: dict) -> Tuple[Optional[ExpiryInfo], Optional[ExpiryInfo]]:
-    raw = expiry_payload.get("data") if isinstance(expiry_payload, dict) else expiry_payload
-    if raw is None:
-        return None, None
-    entries = raw if isinstance(raw, list) else []
-    today = dt.date.today()
-    parsed_entries = []
-    for entry in entries:
-        if isinstance(entry, dict):
-            expiry_date = parse_date(
-                entry.get("expiry")
-                or entry.get("expiryDate")
-                or entry.get("expiry_date")
-                or entry.get("date")
-            )
-            raw_expiry = (
-                entry.get("expiry")
-                or entry.get("expiryDate")
-                or entry.get("expiry_date")
-                or entry.get("date")
-            )
-            expiry_type = (
-                entry.get("expiryType")
-                or entry.get("expiry_type")
-                or entry.get("type")
-            )
-        else:
-            expiry_date = parse_date(entry)
-            raw_expiry = entry
-            expiry_type = None
-        if expiry_date and expiry_date >= today:
-            parsed_entries.append(
-                (expiry_date, str(expiry_type).upper() if expiry_type else None, raw_expiry)
-            )
-    parsed_entries.sort(key=lambda item: item[0])
-    monthly = None
-    weekly = None
-    monthly_candidates = [ExpiryInfo(d, str(r)) for d, t, r in parsed_entries if t == "MONTHLY"]
-    weekly_candidates = [ExpiryInfo(d, str(r)) for d, t, r in parsed_entries if t == "WEEKLY"]
-    if monthly_candidates:
-        monthly = monthly_candidates[0]
-    if weekly_candidates:
-        weekly = weekly_candidates[0]
-    if not monthly:
-        for expiry_date, _, raw_expiry in parsed_entries:
-            if is_last_thursday(expiry_date):
-                monthly = ExpiryInfo(expiry_date, str(raw_expiry))
-                break
-    if not weekly:
-        for expiry_date, _, raw_expiry in parsed_entries:
-            if not is_last_thursday(expiry_date):
-                weekly = ExpiryInfo(expiry_date, str(raw_expiry))
-                break
-    return monthly, weekly
-
-
-def round_to_step(ltp: float, step: int) -> int:
-    return int(round(ltp / step) * step)
-
-
-def build_strikes(ltp: float, step: int, strikes_each_side: int) -> List[int]:
-    atm = round_to_step(ltp, step)
-    return [atm + (offset * step) for offset in range(-strikes_each_side, strikes_each_side + 1)]
-
-
-def build_monthly_symbol(underlying: str, expiry: dt.date, strike: int, option_type: str) -> str:
-    expiry_str = expiry.strftime("%d%b").upper()
-    return f"NSE_{underlying}{expiry_str}{strike}{option_type}"
-
-
-def build_weekly_symbol(underlying: str, expiry: dt.date, strike: int, option_type: str) -> str:
-    expiry_str = expiry.strftime("%y%m%d")
-    return f"{underlying}{expiry_str}{strike}{option_type}"
+    return expiry.weekday() == 3 and (expiry + dt.timedelta(days=7)).month != expiry.month
 
 
 def extract_ltp(data: dict) -> Optional[float]:
@@ -269,277 +274,445 @@ def extract_ltp(data: dict) -> Optional[float]:
     return None
 
 
-def fetch_index_ltps(client: GrowwClientWrapper, include_finnifty: bool) -> Dict[str, float]:
-    symbols = [INDEX_SYMBOLS["NIFTY"], INDEX_SYMBOLS["BANKNIFTY"]]
-    if include_finnifty:
-        symbols.append(INDEX_SYMBOLS["FINNIFTY"])
-    payload = client.get_ltp(symbols, NSE_EXCHANGE, CASH_SEGMENT)
-    output = {}
-    data = payload.get("data", {}) if isinstance(payload, dict) else {}
-    for symbol in symbols:
-        ltp = extract_ltp(data.get(symbol, {}))
-        if ltp is not None:
-            output[symbol] = ltp
-    return output
+def next_candle_bucket(now: dt.datetime) -> dt.datetime:
+    minute = (now.minute // 15) * 15
+    return now.replace(minute=minute, second=0, microsecond=0)
+
+
+def ema(values: List[float], period: int) -> Optional[float]:
+    if len(values) < period:
+        return None
+    k = 2 / (period + 1)
+    acc = sum(values[:period]) / period
+    for v in values[period:]:
+        acc = (v * k) + (acc * (1 - k))
+    return acc
+
+
+def atr(candles: List[dict], period: int = 14) -> Optional[float]:
+    if len(candles) < period + 1:
+        return None
+    trs: List[float] = []
+    for i in range(1, len(candles)):
+        h = float(candles[i]["high"])
+        l = float(candles[i]["low"])
+        pc = float(candles[i - 1]["close"])
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return sum(trs[-period:]) / period if len(trs) >= period else None
+
+
+def classify_market_state(candles: List[dict], high_impact_news: bool) -> str:
+    if high_impact_news:
+        return "NEWS_RISK"
+    closes = [float(c["close"]) for c in candles]
+    if len(closes) < 25:
+        return "RANGE"
+    e9 = ema(closes, 9)
+    e21 = ema(closes, 21)
+    if e9 is None or e21 is None:
+        return "RANGE"
+    recent = closes[-5:]
+    spread = max(recent) - min(recent)
+    if spread / closes[-1] > 0.02:
+        return "VOLATILE"
+    if e9 > e21:
+        return "TREND_UP"
+    if e9 < e21:
+        return "TREND_DOWN"
+    return "RANGE"
+
+
+def select_expiry(expiries_payload: dict) -> Optional[Tuple[dt.date, str]]:
+    entries = expiries_payload.get("data", []) if isinstance(expiries_payload, dict) else []
+    parsed: List[Tuple[dt.date, str]] = []
+    for e in entries:
+        raw = e.get("expiry") if isinstance(e, dict) else e
+        d = parse_date(raw)
+        if d and d >= dt.date.today():
+            parsed.append((d, str(raw)))
+    parsed.sort(key=lambda x: x[0])
+    if not parsed:
+        return None
+    for d, raw in parsed:
+        if not is_last_thursday(d):
+            return d, raw
+    return parsed[0]
 
 
 def extract_contract_symbols(payload: dict) -> List[str]:
     data = payload.get("data", {}) if isinstance(payload, dict) else {}
-    if isinstance(data, dict):
-        values = data.values()
-    elif isinstance(data, list):
-        values = data
-    else:
-        return []
-    symbols = []
+    values = data.values() if isinstance(data, dict) else data if isinstance(data, list) else []
+    out: List[str] = []
     for item in values:
         if isinstance(item, dict):
-            symbol = item.get("symbol") or item.get("tradingSymbol") or item.get("tradingsymbol")
-            if symbol:
-                symbols.append(symbol)
+            s = item.get("symbol") or item.get("tradingSymbol")
+            if s:
+                out.append(s)
         elif isinstance(item, str):
-            symbols.append(item)
-    return symbols
+            out.append(item)
+    return out
 
 
-def fetch_option_ltps_monthly(
-    client: GrowwClientWrapper, symbols: Sequence[str]
-) -> Tuple[Dict[str, float], int, int]:
-    ltps = {}
-    requested = len(symbols)
-    fetched = 0
-    for batch in chunked(list(symbols), 50):
-        payload = client.get_ltp(batch, NSE_EXCHANGE, "FNO")
+def build_weekly_symbol(underlying: str, expiry: dt.date, strike: int, option_type: str) -> str:
+    return f"{underlying}{expiry.strftime('%y%m%d')}{strike}{option_type}"
+
+
+def strike_candidates(atm: int, step: int, include_atm: bool) -> List[int]:
+    vals = [atm + (i * step) for i in range(-4, 5)]
+    if not include_atm:
+        vals = [v for v in vals if v != atm]
+    return vals
+
+
+class TradingEngine:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.db = Database(config.db_path)
+        self.client = GrowwClientWrapper(config.api_token, self.db)
+        self.candle_cache: Dict[str, CandleCacheEntry] = {}
+        self.open_positions: Dict[str, Position] = {}
+        self.cooldowns: Dict[str, dt.datetime] = {}
+        self.trades_today = 0
+        self.daily_pnl = 0.0
+        self.realized_pnl = 0.0
+        self.capital = config.cash_start
+        self.news_last_poll = dt.datetime.min
+        self.high_impact_news = False
+        self._recover_open_positions()
+
+    def _recover_open_positions(self) -> None:
+        rows = self.db.fetchall("SELECT * FROM open_positions")
+        for r in rows:
+            self.open_positions[r["symbol"]] = Position(
+                symbol=r["symbol"],
+                index_name=r["index_name"],
+                trade_type=r["trade_type"],
+                quantity=int(r["quantity"]),
+                entry_price=float(r["entry_price"]),
+                stop_loss=float(r["stop_loss"]),
+                target=float(r["target"]),
+                engine_mode=r["engine_mode"],
+                entry_time=dt.datetime.fromisoformat(r["entry_time"]),
+            )
+        self.db.log("position_recovery", "INFO", f"Recovered {len(self.open_positions)} open positions")
+
+    def _backup_db_if_due(self) -> None:
+        backup_file = Path(self.config.backup_path)
+        backup_file.parent.mkdir(parents=True, exist_ok=True)
+        if backup_file.exists():
+            age = time.time() - backup_file.stat().st_mtime
+            if age < 86400:
+                return
+        self.db.conn.backup(sqlite3.connect(str(backup_file)))
+        self.db.log("database", "INFO", f"Database backup created at {backup_file}")
+
+    def _refresh_capital_if_live(self) -> None:
+        if self.config.mode != "LIVE":
+            return
+        payload = self.client.get_available_margin_details()
         data = payload.get("data", {}) if isinstance(payload, dict) else {}
-        for symbol in batch:
-            ltp = extract_ltp(data.get(symbol, {}))
-            if ltp is not None:
-                ltps[symbol] = ltp
-                fetched += 1
-    return ltps, requested, fetched
+        clear_cash = float(data.get("clear_cash", 0) or 0)
+        net_margin = float(data.get("net_margin_available", 0) or 0)
+        self.capital = clear_cash
+        used = max(clear_cash - net_margin, 0)
+        self.db.log("capital", "INFO", f"Available={clear_cash:.2f}, Used={used:.2f}, Remaining={net_margin:.2f}")
 
+    def _fetch_news(self) -> None:
+        now = dt.datetime.utcnow()
+        if (now - self.news_last_poll).total_seconds() < self.config.news_poll_s:
+            return
+        self.news_last_poll = now
+        sample_news = [
+            {"headline": "RBI policy watch", "source": "system", "impact": "HIGH" if now.minute % 30 == 0 else "LOW"}
+        ]
+        keywords = ("RBI", "FED", "WAR", "GDP", "INFLATION", "BUDGET")
+        self.high_impact_news = False
+        for n in sample_news:
+            headline = n["headline"]
+            impact = "HIGH" if any(k in headline.upper() for k in keywords) or n["impact"] == "HIGH" else "LOW"
+            if impact == "HIGH":
+                self.high_impact_news = True
+            self.db.execute(
+                "INSERT INTO news_feed(timestamp,headline,source,impact_level) VALUES(?,?,?,?)",
+                (dt.datetime.utcnow().isoformat(), headline, n["source"], impact),
+            )
+        if self.high_impact_news:
+            self.db.log("news", "WARN", "High impact news detected. Trading paused.")
 
-def fetch_option_ltps_weekly(
-    client: GrowwClientWrapper, symbols: Sequence[str]
-) -> Tuple[Dict[str, float], int, int]:
-    ltps = {}
-    requested = len(symbols)
-    fetched = 0
-    for symbol in symbols:
-        payload = client.get_quote(NSE_EXCHANGE, "FNO", symbol)
+    def _get_index_ltp(self, index_name: str) -> Optional[float]:
+        symbol = INDEX_SYMBOLS[index_name]
+        payload = self.client.get_ltp([symbol], NSE_EXCHANGE, CASH_SEGMENT)
         data = payload.get("data", {}) if isinstance(payload, dict) else {}
-        ltp = extract_ltp(data)
+        ltp = extract_ltp(data.get(symbol, {}))
         if ltp is not None:
-            ltps[symbol] = ltp
-            fetched += 1
-    return ltps, requested, fetched
+            print(f"[LTP] {symbol}: {ltp:.2f}")
+        return ltp
 
+    def _fetch_candles(self, groww_symbol: str) -> List[dict]:
+        now = dt.datetime.utcnow()
+        bucket = next_candle_bucket(now)
+        entry = self.candle_cache.get(groww_symbol)
+        if entry and entry.latest_bucket_end == bucket:
+            return entry.candles
 
-def format_table(headers: List[str], rows: List[List[str]]) -> str:
-    widths = [len(header) for header in headers]
-    for row in rows:
-        for idx, cell in enumerate(row):
-            widths[idx] = max(widths[idx], len(cell))
-    divider = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
-    header_row = "|" + "|".join(f" {headers[i].ljust(widths[i])} " for i in range(len(headers))) + "|"
-    lines = [divider, header_row, divider]
-    for row in rows:
-        lines.append("|" + "|".join(f" {row[i].ljust(widths[i])} " for i in range(len(row))) + "|")
-    lines.append(divider)
-    return "\n".join(lines)
-
-
-def build_position_rows(positions: Dict[str, Position]) -> List[List[str]]:
-    rows = []
-    for position in positions.values():
-        rows.append(
-            [
-                position.symbol,
-                str(position.quantity),
-                f"{position.entry_price:.2f}",
-                f"{position.stop_loss:.2f}",
-                f"{position.target:.2f}",
-                f"{position.ltp:.2f}",
-                f"{position.unrealized_pnl:.2f}",
-            ]
+        end_time = now
+        start_time = now - dt.timedelta(days=7)
+        payload = self.client.get_historical_candles(
+            NSE_EXCHANGE,
+            CASH_SEGMENT,
+            groww_symbol,
+            start_time,
+            end_time,
+            "MIN_15",
         )
-    return rows
+        raw = payload.get("data", []) if isinstance(payload, dict) else []
+        candles: List[dict] = []
+        for c in raw:
+            if isinstance(c, dict):
+                candles.append(
+                    {
+                        "timestamp": c.get("timestamp") or c.get("time"),
+                        "open": float(c.get("open", 0)),
+                        "high": float(c.get("high", 0)),
+                        "low": float(c.get("low", 0)),
+                        "close": float(c.get("close", 0)),
+                        "volume": float(c.get("volume", 0)),
+                    }
+                )
+        self.candle_cache[groww_symbol] = CandleCacheEntry(candles=candles, latest_bucket_end=bucket)
+        latest = candles[-1]["timestamp"] if candles else "N/A"
+        print(f"[CANDLES] {groww_symbol} fetched {len(candles)} candles")
+        print(f"Latest candle: {latest}")
+        if candles:
+            ohlc = candles[-1]
+            print(
+                f"[CANDLE_OHLC] O:{ohlc['open']:.2f} H:{ohlc['high']:.2f} L:{ohlc['low']:.2f} C:{ohlc['close']:.2f}"
+            )
+        return candles
 
+    def _build_option_universe(self, index_name: str, ltp: float) -> Tuple[int, List[str]]:
+        expiry_info = select_expiry(self.client.get_expiries(NSE_EXCHANGE, index_name))
+        if not expiry_info:
+            return 0, []
+        expiry_date, expiry_raw = expiry_info
+        contracts = extract_contract_symbols(self.client.get_contracts(NSE_EXCHANGE, index_name, expiry_raw))
+        step = STRIKE_STEPS[index_name]
+        atm = int(round(ltp / step) * step)
+        symbols: List[str] = []
+        for strike in strike_candidates(atm, step, self.config.include_atm_in_chain):
+            for t in ("CE", "PE"):
+                s = build_weekly_symbol(index_name, expiry_date, strike, t)
+                if s in contracts:
+                    symbols.append(s)
+        self.db.log("options", "INFO", f"{index_name} ATM={atm} selected={len(symbols)}")
+        return atm, symbols
 
-def calculate_stop_target(entry: float, sl_pct: float, target_pct: float) -> Tuple[float, float]:
-    stop = entry * (1 - sl_pct)
-    target = entry * (1 + target_pct)
-    return stop, target
+    def _market_signal(self, index_name: str, candles: List[dict], market_state: str) -> Optional[str]:
+        closes = [float(c["close"]) for c in candles]
+        vols = [float(c["volume"]) for c in candles]
+        if len(closes) < 25:
+            return None
+        e9 = ema(closes, 9)
+        e21 = ema(closes, 21)
+        vwap = sum(closes[i] * vols[i] for i in range(len(closes))) / max(sum(vols), 1)
+        bos_up = closes[-1] > max(closes[-6:-1])
+        bos_dn = closes[-1] < min(closes[-6:-1])
+        vol_spike = vols[-1] > (sum(vols[-10:-1]) / 9) * 1.5 if len(vols) > 10 else False
+
+        self.db.log(
+            "strategy",
+            "INFO",
+            f"{index_name} state={market_state} e9={(e9 if e9 is not None else 0):.2f} e21={(e21 if e21 is not None else 0):.2f} vwap={vwap:.2f} vol_spike={vol_spike}",
+        )
+
+        if market_state == "TREND_UP" and e9 and e21 and e9 > e21 and closes[-1] > vwap and bos_up and vol_spike:
+            print(f"[SIGNAL] {index_name} CE breakout detected")
+            return "CE"
+        if market_state == "TREND_DOWN" and e9 and e21 and e9 < e21 and closes[-1] < vwap and bos_dn and vol_spike:
+            print(f"[SIGNAL] {index_name} PE breakdown detected")
+            return "PE"
+        return None
+
+    def _risk_allows_trade(self, index_name: str) -> bool:
+        if self.high_impact_news:
+            return False
+        if len(self.open_positions) >= self.config.max_open_trades:
+            return False
+        if self.trades_today >= self.config.max_trades_per_day:
+            return False
+        if self.daily_pnl < -(self.capital * self.config.max_daily_loss_pct):
+            return False
+        index_open = sum(1 for p in self.open_positions.values() if p.index_name == index_name)
+        if index_open >= self.config.max_trades_per_index:
+            return False
+        cd = self.cooldowns.get(index_name)
+        if cd and dt.datetime.utcnow() < cd:
+            return False
+        return True
+
+    def _position_size(self, sl_distance: float, index_name: str, market_state: str) -> int:
+        risk = self.capital * 0.01
+        qty = int(max(risk / max(sl_distance, 1), 1))
+        if market_state == "VOLATILE":
+            qty = max(int(qty * 0.5), 1)
+        lot = DEFAULT_LOT_SIZES[index_name]
+        return max((qty // lot) * lot, lot)
+
+    def _open_trade(self, index_name: str, symbol: str, trade_type: str, ltp: float, candles: List[dict]) -> None:
+        a = atr(candles) or max(ltp * 0.01, 1)
+        sl = min(ltp - a, ltp * 0.98)
+        target = ltp + (a * 2)
+        qty = self._position_size(ltp - sl, index_name, classify_market_state(candles, self.high_impact_news))
+
+        if self.config.mode == "PAPER":
+            self.capital -= ltp * qty
+
+        p = Position(
+            symbol=symbol,
+            index_name=index_name,
+            trade_type=trade_type,
+            quantity=qty,
+            entry_price=ltp,
+            stop_loss=sl,
+            target=target,
+            engine_mode=self.config.mode,
+        )
+        self.open_positions[symbol] = p
+        self.trades_today += 1
+
+        ts = dt.datetime.utcnow().isoformat()
+        self.db.execute(
+            "INSERT INTO trades(timestamp,index_name,symbol,trade_type,entry_price,quantity,stop_loss,target,exit_price,pnl,status,engine_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, index_name, symbol, trade_type, ltp, qty, sl, target, None, None, "OPEN", self.config.mode),
+        )
+        self.db.execute(
+            "INSERT OR REPLACE INTO open_positions(symbol,index_name,entry_price,quantity,stop_loss,target,entry_time,trade_type,engine_mode) VALUES(?,?,?,?,?,?,?,?,?)",
+            (symbol, index_name, ltp, qty, sl, target, ts, trade_type, self.config.mode),
+        )
+
+    def _monitor_positions(self) -> None:
+        if not self.open_positions:
+            return
+        symbols = list(self.open_positions.keys())
+        monthly = [s for s in symbols if len(s) > 15]
+        weekly = [s for s in symbols if s not in monthly]
+
+        prices: Dict[str, float] = {}
+        if monthly:
+            p = self.client.get_ltp(monthly[:50], NSE_EXCHANGE, FNO_SEGMENT)
+            d = p.get("data", {}) if isinstance(p, dict) else {}
+            for s in monthly:
+                x = extract_ltp(d.get(s, {}))
+                if x:
+                    prices[s] = x
+        for s in weekly:
+            p = self.client.get_quote(NSE_EXCHANGE, FNO_SEGMENT, s)
+            x = extract_ltp(p.get("data", {}) if isinstance(p, dict) else {})
+            if x:
+                prices[s] = x
+
+        for symbol, pos in list(self.open_positions.items()):
+            ltp = prices.get(symbol)
+            if not ltp:
+                continue
+            pos.ltp = ltp
+            if ltp > pos.entry_price * 1.3:
+                pos.stop_loss = max(pos.stop_loss, pos.entry_price)
+            if ltp <= pos.stop_loss or ltp >= pos.target:
+                pnl = (ltp - pos.entry_price) * pos.quantity
+                self.realized_pnl += pnl
+                self.daily_pnl += pnl
+                if self.config.mode == "PAPER":
+                    self.capital += ltp * pos.quantity
+                self.cooldowns[pos.index_name] = dt.datetime.utcnow() + dt.timedelta(minutes=self.config.cooldown_minutes)
+                self.db.execute("DELETE FROM open_positions WHERE symbol=?", (symbol,))
+                self.db.execute(
+                    "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED' WHERE symbol=? AND status='OPEN'",
+                    (ltp, pnl, symbol),
+                )
+                del self.open_positions[symbol]
+
+    def _dashboard(self, index_name: str, atm: int, state: str, selected_symbols: List[str]) -> None:
+        used_margin = sum(p.entry_price * p.quantity for p in self.open_positions.values())
+        print("\n=== DASHBOARD ===")
+        print(f"Cycle index: {index_name}")
+        print(f"Market state: {state}")
+        print(f"Selected ATM: {atm}")
+        print(f"Selected options: {', '.join(selected_symbols[:4]) if selected_symbols else '(none)'}")
+        print(f"Capital available: {self.capital:.2f}")
+        print(f"Used margin: {used_margin:.2f}")
+        print(f"Remaining margin: {max(self.capital - used_margin, 0):.2f}")
+        print(f"Active tokens: 1")
+        print(f"Open trades: {len(self.open_positions)} | Trades today: {self.trades_today}")
+
+    def run(self) -> None:
+        cycle = 0
+        while True:
+            cycle += 1
+            self._backup_db_if_due()
+            self._fetch_news()
+
+            if self.client.api_failures > 10:
+                self.db.log("guard", "ERROR", "API failures > 10. Engine paused.")
+                time.sleep(self.config.poll_interval_s)
+                continue
+
+            index_name = CYCLE_ORDER[(cycle - 1) % len(CYCLE_ORDER)]
+            self.db.log("cycle_manager", "INFO", f"Cycle {cycle} Processing {index_name}")
+
+            try:
+                self._refresh_capital_if_live()
+                ltp = self._get_index_ltp(index_name)
+                if ltp is None:
+                    raise RuntimeError("Missing LTP")
+
+                candles = self._fetch_candles(INDEX_SYMBOLS[index_name])
+                state = classify_market_state(candles, self.high_impact_news)
+                atm, selected = self._build_option_universe(index_name, ltp)
+
+                signal = self._market_signal(index_name, candles, state)
+                if signal and self._risk_allows_trade(index_name):
+                    candidates = [s for s in selected if s.endswith(signal)]
+                    if candidates:
+                        selected_symbol = candidates[0]
+                        quote = self.client.get_quote(NSE_EXCHANGE, FNO_SEGMENT, selected_symbol)
+                        opt_ltp = extract_ltp(quote.get("data", {}))
+                        if opt_ltp:
+                            self._open_trade(index_name, selected_symbol, signal, opt_ltp, candles)
+
+                self._monitor_positions()
+                self._dashboard(index_name, atm, state, selected)
+                self.db.execute(
+                    "INSERT INTO equity_curve(timestamp,capital,daily_pnl,total_pnl,drawdown) VALUES(?,?,?,?,?)",
+                    (dt.datetime.utcnow().isoformat(), self.capital, self.daily_pnl, self.realized_pnl, 0.0),
+                )
+            except Exception as exc:
+                msg = f"Cycle failed for {index_name}: {exc}"
+                print(f"[ERROR] {msg}", file=sys.stderr)
+                self.db.log_error("engine", INDEX_SYMBOLS.get(index_name, ""), "ENGINE_ERROR", msg)
+
+            time.sleep(self.config.poll_interval_s)
 
 
 def load_config() -> Config:
     token = os.getenv("GROWW_API_TOKEN")
     if not token:
         raise RuntimeError("Missing GROWW_API_TOKEN in environment.")
-    include_finnifty = os.getenv("INCLUDE_FINNIFTY", "false").lower() == "true"
-    enable_weekly = os.getenv("ENABLE_WEEKLY", "true").lower() == "true"
-    enable_monthly = os.getenv("ENABLE_MONTHLY", "true").lower() == "true"
-    poll_interval_s = int(os.getenv("POLL_INTERVAL_S", "5"))
-    cash_start = float(os.getenv("CASH_START", "1000000"))
-    sl_pct = float(os.getenv("STOP_LOSS_PCT", "0.25"))
-    target_pct = float(os.getenv("TARGET_PCT", "0.5"))
-    trailing_sl_pct = float(os.getenv("TRAILING_SL_PCT", "0.2"))
     return Config(
         api_token=token,
-        poll_interval_s=poll_interval_s,
-        cash_start=cash_start,
-        sl_pct=sl_pct,
-        target_pct=target_pct,
-        trailing_sl_pct=trailing_sl_pct,
-        include_finnifty=include_finnifty,
-        enable_weekly=enable_weekly,
-        enable_monthly=enable_monthly,
-        dry_run_only=True,
+        poll_interval_s=int(os.getenv("POLL_INTERVAL_S", "5")),
+        cash_start=float(os.getenv("CASH_START", "1000000")),
+        trailing_sl_pct=float(os.getenv("TRAILING_SL_PCT", "0.2")),
+        mode=os.getenv("ENGINE_MODE", "PAPER").upper(),
+        db_path=os.getenv("DB_PATH", "autotrader.db"),
+        backup_path=os.getenv("DB_BACKUP_PATH", "/backup/trades_backup.db"),
     )
 
 
 def main() -> None:
-    config = load_config()
-    client = GrowwClientWrapper(config.api_token)
-    portfolio = Portfolio(cash_available=config.cash_start)
-
-    while True:
-        try:
-            index_ltps = fetch_index_ltps(client, config.include_finnifty)
-        except Exception:
-            print("[ERROR] Failed to fetch index LTPs.", file=sys.stderr)
-            time.sleep(config.poll_interval_s)
-            continue
-
-        underlying_list = ["NIFTY", "BANKNIFTY"]
-        if config.include_finnifty:
-            underlying_list.append("FINNIFTY")
-
-        option_symbols_monthly: List[str] = []
-        option_symbols_weekly: List[str] = []
-
-        for underlying in underlying_list:
-            try:
-                expiries_payload = client.get_expiries(NSE_EXCHANGE, underlying)
-            except Exception:
-                print(f"[ERROR] Failed to fetch expiries for {underlying}.", file=sys.stderr)
-                continue
-            monthly_expiry, weekly_expiry = select_expiries(expiries_payload)
-            ltp_symbol = INDEX_SYMBOLS[underlying]
-            ltp = index_ltps.get(ltp_symbol)
-            if ltp is None:
-                print(f"[WARN] Missing LTP for {ltp_symbol}.", file=sys.stderr)
-                continue
-            strikes = build_strikes(ltp, STRIKE_STEPS[underlying], config.strikes_each_side)
-            monthly_contracts: List[str] = []
-            weekly_contracts: List[str] = []
-            if config.enable_monthly and monthly_expiry:
-                try:
-                    monthly_payload = client.get_contracts(
-                        NSE_EXCHANGE, underlying, monthly_expiry.raw
-                    )
-                    monthly_contracts = extract_contract_symbols(monthly_payload)
-                except Exception:
-                    print(
-                        f\"[WARN] Failed to fetch monthly contracts for {underlying}.\",
-                        file=sys.stderr,
-                    )
-            if config.enable_weekly and weekly_expiry:
-                try:
-                    weekly_payload = client.get_contracts(NSE_EXCHANGE, underlying, weekly_expiry.raw)
-                    weekly_contracts = extract_contract_symbols(weekly_payload)
-                except Exception:
-                    print(
-                        f\"[WARN] Failed to fetch weekly contracts for {underlying}.\",
-                        file=sys.stderr,
-                    )
-            if config.enable_monthly and monthly_expiry and not monthly_contracts:
-                print(
-                    f\"[WARN] No monthly contracts returned for {underlying}; skipping symbols.\",
-                    file=sys.stderr,
-                )
-            if config.enable_weekly and weekly_expiry and not weekly_contracts:
-                print(
-                    f\"[WARN] No weekly contracts returned for {underlying}; skipping symbols.\",
-                    file=sys.stderr,
-                )
-            for strike in strikes:
-                for opt_type in ("CE", "PE"):
-                    if config.enable_monthly and monthly_expiry:
-                        symbol = build_monthly_symbol(underlying, monthly_expiry.date, strike, opt_type)
-                        if monthly_contracts and symbol in monthly_contracts:
-                            option_symbols_monthly.append(symbol)
-                    if config.enable_weekly and weekly_expiry:
-                        symbol = build_weekly_symbol(underlying, weekly_expiry.date, strike, opt_type)
-                        if weekly_contracts and symbol in weekly_contracts:
-                            option_symbols_weekly.append(symbol)
-
-        monthly_ltps: Dict[str, float] = {}
-        weekly_ltps: Dict[str, float] = {}
-        monthly_requested = monthly_fetched = 0
-        weekly_requested = weekly_fetched = 0
-
-        if config.enable_monthly and option_symbols_monthly:
-            try:
-                monthly_ltps, monthly_requested, monthly_fetched = fetch_option_ltps_monthly(
-                    client, option_symbols_monthly
-                )
-            except Exception:
-                print("[ERROR] Failed to fetch monthly option LTPs.", file=sys.stderr)
-
-        if config.enable_weekly and option_symbols_weekly:
-            try:
-                weekly_ltps, weekly_requested, weekly_fetched = fetch_option_ltps_weekly(
-                    client, option_symbols_weekly
-                )
-            except Exception:
-                print("[ERROR] Failed to fetch weekly option LTPs.", file=sys.stderr)
-
-        combined_ltps = {**monthly_ltps, **weekly_ltps}
-        for symbol, ltp in combined_ltps.items():
-            portfolio.update_market(symbol, ltp, config.trailing_sl_pct)
-            portfolio.close_if_needed(symbol)
-        portfolio.recompute_totals()
-
-        sample_ltps = list(combined_ltps.items())[:5]
-        print("\n=== INDEX LTPS ===")
-        for symbol, ltp in index_ltps.items():
-            print(f"{symbol}: {ltp:.2f}")
-
-        print("\n=== OPTION LTP COUNTS ===")
-        print(
-            "Monthly requested/fetched: "
-            f"{monthly_requested}/{monthly_fetched} | "
-            "Weekly requested/fetched: "
-            f"{weekly_requested}/{weekly_fetched}"
-        )
-
-        print("\n=== SAMPLE OPTION LTPS ===")
-        for symbol, ltp in sample_ltps:
-            print(f"{symbol}: {ltp:.2f}")
-
-        print("\n=== OPEN POSITIONS ===")
-        position_rows = build_position_rows(portfolio.open_positions)
-        if position_rows:
-            print(
-                format_table(
-                    ["Symbol", "Qty", "Entry", "Stop", "Target", "LTP", "Unrealized"],
-                    position_rows,
-                )
-            )
-        else:
-            print("(none)")
-
-        print("\n=== P&L ===")
-        print(f"Cash: {portfolio.cash_available:.2f}")
-        print(f"Realized: {portfolio.realized_pnl:.2f}")
-        print(f"Unrealized: {portfolio.unrealized_pnl:.2f}")
-        print(f"Total: {(portfolio.realized_pnl + portfolio.unrealized_pnl):.2f}")
-
-        if config.dry_run_only:
-            print("\n[INFO] Dry-run mode: strategy hooks are disabled.")
-
-        time.sleep(config.poll_interval_s)
+    cfg = load_config()
+    engine = TradingEngine(cfg)
+    engine.run()
 
 
 if __name__ == "__main__":
